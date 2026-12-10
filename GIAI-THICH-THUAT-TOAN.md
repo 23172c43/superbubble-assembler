@@ -1424,21 +1424,62 @@ Vì `FIND-EXIT(s)` đã trả về superbubble **tối tiểu** cho `s` đó. Đ
 
 ### `include_trivial` là gì
 
-Với đồ thị 4 đỉnh thông thường, chạy thật:
+**Một câu:** cờ này quyết định **có tính các "superbubble tầm thường" hay không** — tức những cặp `(s, t)` mà vùng giữa **rỗng** (chỉ là một cạnh `s→t` hoặc một đoạn thẳng, **không có nhánh song song nào**).
 
-```
-include_trivial=False → [(0, 3, [0,1,2,3])]     ← chỉ bong bóng thật
-include_trivial=True  → [(0, 3, [0,1,2,3])]     ← giống hệt (không có gì thêm)
+Lý do nó tồn tại: về **định nghĩa toán học**, một cạnh đơn `s→t` vẫn thoả mãn đủ 4 điều kiện của superbubble (đến được, khép kín, không vòng, tối tiểu). Nhưng về **ý nghĩa sinh học**, nó **không phải bong bóng** — không có gì để "chọn" cả. Giữ nó chỉ làm nhiễu danh sách và tốn công `RESOLVE` mà không mang lại thông tin.
+
+### Hai bộ lọc trong code
+
+```python
+for s in nodes:
+    if not include_trivial and len(adj.get(s, ())) < 2:
+        continue                    # ← bộ lọc 1: s phải có ≥ 2 cạnh ra
+    found = find_exit(adj, radj, s)
+    if found is None: continue
+    t, u_set = found
+    if not include_trivial and len(u_set) <= 2:
+        continue                    # ← bộ lọc 2: |U| phải > 2
 ```
 
-Nhưng với **chuỗi 2 đỉnh** `0→1`:
+### Bộ lọc nào thực sự có tác dụng?
 
-```
-include_trivial=False → []                      ← |U| = 2 → bị lọc
-include_trivial=True  → [(0, 1, [0, 1])]        ← giữ lại
+Tôi thử **nghiệm** điều này: nếu `outdeg(s) >= 2` (qua bộ lọc 1), thì có bao giờ `|U| <= 2` (bị bộ lọc 2 loại) không?
+
+**Chứng minh: không bao giờ.**
+- `outdeg(s) >= 2` → `s` có ≥ 2 cạnh ra.
+- `FIND-EXIT` đẩy **cả hai** đỉnh con vào `visited` (hoặc `queue`).
+- ⇒ `U` chứa `s` **cộng ≥ 2 đỉnh khác** ⇒ `|U| >= 3`.
+
+Kiểm chứng bằng brute-force: **462,406** trường hợp có `outdeg(s) >= 2` → **0 lần** `|U| <= 2`.
+
+**Kết luận:** bộ lọc 2 ([superbubble.py:109](assembler/superbubble.py#L109)) là **code chết** — không bao giờ chạy. Chỉ bộ lọc 1 (dòng 103) có tác dụng thật.
+
+### Bảng hành vi chạy thật
+
+| Đồ thị | `include_trivial=False` | `include_trivial=True` |
+|---|---|---|
+| chuỗi `0→1` | `[]` | `[(0,1,[0,1])]` |
+| chuỗi `0→1→2` | `[]` | `[(0,1,[0,1]), (1,2,[1,2])]` |
+| bong bóng `0→{1,2}→3` | `[(0,3,[0,1,2,3])]` | **giống hệt** |
+| diamond có shortcut `0→{1,2,3}→3` | `[(0,3,[0,1,2,3])]` | **giống hệt** |
+
+Đọc bảng: với **bong bóng thật**, cờ này **không đổi gì**. Nó chỉ có tác dụng trên **đoạn thẳng**.
+
+Với `include_trivial=True`, chuỗi 3 đỉnh cho ra **2 superbubble** `(0,1)` và `(1,2)` — nhưng đó chỉ là **từng cạnh đơn lẻ** được "thăng cấp" thành superbubble. Không có ý nghĩa sinh học.
+
+### Ai gọi `include_trivial=False`?
+
+Mọi nơi trong pipeline:
+
+```python
+# resolve_superbubbles
+sbs = [sb for sb in find_superbubbles(ug, include_trivial=False) ...]
 ```
 
-`FIND-EXIT(0)` vẫn trả `(1, {0,1})`, nhưng `SUPER-BUBBLES` lọc bỏ vì `|U| <= 2`. Bong bóng 2 đỉnh là "tầm thường" — giải nó không mang lại thông tin gì.
+`resolve_superbubbles` **luôn** dùng `False`. Nếu dùng `True`, nó sẽ cố "giải" từng cạnh đơn — vô nghĩa và rất chậm (mỗi cạnh thành 1 superbubble).
+
+Cờ này chỉ hữu ích cho **kiểm thử**: `tests/test_brute.py` chạy cả hai chế độ để so sánh với `BRUTE-SUPERBUBBLES`, xác nhận hai cài đặt **định nghĩa giống nhau** kể cả ở trường hợp biên.
+
 
 ### Vì sao vẫn tìm được superbubble lồng nhau
 
