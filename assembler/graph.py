@@ -263,6 +263,30 @@ def unitigs_to_kmers(ug: UnitigGraph) -> dict[str, int]:
     return kmers
 
 
+def compact_linear_unitigs(ug: UnitigGraph) -> UnitigGraph:
+    """Merge maximal 1-out -> 1-in linear unitig chains in place without re-hashing k-mers."""
+    overlap = ug.k - 1
+    while True:
+        merged_any = False
+        for u in sorted(ug.unitigs.keys()):
+            if u not in ug.unitigs or ug.outdeg(u) != 1:
+                continue
+            v = next(iter(ug.succs(u)))
+            if v == u or v not in ug.unitigs or ug.indeg(v) != 1:
+                continue
+            ut_u = ug.unitigs[u]
+            ut_v = ug.unitigs[v]
+            ut_u.seq = ut_u.seq + ut_v.seq[overlap:]
+            ut_u.kmer_counts = ut_u.kmer_counts + ut_v.kmer_counts
+            for w in list(ug.succs(v)):
+                ug.add_edge(u, w)
+            ug.remove_unitig(v)
+            merged_any = True
+        if not merged_any:
+            break
+    return ug
+
+
 def recompact(ug: UnitigGraph) -> UnitigGraph:
     """Decompose unitigs back into k-mers, rebuild DBG, and re-compact unitigs."""
     kmers = unitigs_to_kmers(ug)

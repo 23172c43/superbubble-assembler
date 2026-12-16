@@ -3,8 +3,8 @@
 Bộ lắp ráp hệ gen dựa trên **đồ thị de Bruijn (de Bruijn Graph)** cài đặt bằng Python thuần (standard library Python 3.12+), hỗ trợ:
 - Đếm k-mer từ `FASTA`/`FASTQ` (kể cả `.gz`) hoặc đọc bảng đếm từ **KMC** / **Jellyfish**.
 - Dựng đồ thị de Bruijn, nén đường không phân nhánh thành **UnitigGraph**, và tách ngược unitig về k-mer để tái nén.
-- Đơn giản hóa đồ thị theo 3 chế độ (**Mode A**, **Mode B**, **Mode C**): cắt nhánh cụt (`REMOVE-TIPS`), gộp bong bóng đơn (`SIMPLE-BUBBLES`), `TOUR-BUS-LITE`, và phát hiện/giải quyết **Superbubble** (`FIND-EXIT`, `SUPER-BUBBLES`, `RESOLVE`).
-- Kiểm chứng thuật toán superbubble bằng bộ vét cạn chuẩn vàng (`BRUTE-SUPERBUBBLES`) trên đồ thị ngẫu nhiên và bộ benchmark giả lập lưỡng bội (`hap1`, `hap2`, `truth_variants.tsv`).
+- Đơn giản hóa đồ thị theo 4 chế độ (**Mode A**, **Mode B**, **Mode C**, **Mode D**): cắt nhánh cụt (`REMOVE-TIPS`), gộp bong bóng đơn (`SIMPLE-BUBBLES`), `TOUR-BUS-LITE`, giải quyết tham lam **Superbubble** (`FIND-EXIT`, `SUPER-BUBBLES`, `RESOLVE`), và giải đồng thời **chuỗi siêu bọt khí bằng tối ưu toàn cục MILP** (`Mode D`).
+- Kiểm chứng thuật toán superbubble bằng bộ vét cạn chuẩn vàng (`BRUTE-SUPERBUBBLES`) trên đồ thị ngẫu nhiên và bộ benchmark 3 kịch bản (`diploid`, `repeats`, `metagenome`).
 
 ---
 
@@ -20,7 +20,8 @@ superbubble-assembler/
 │   ├── tips.py                 # REMOVE-TIPS
 │   ├── bubbles.py              # SIMPLE-BUBBLES, TOUR-BUS-LITE
 │   ├── superbubble.py          # FIND-EXIT, SUPER-BUBBLES, RESOLVE
-│   ├── simplify.py             # SIMPLIFY (A/B/C), xuất FASTA
+│   ├── milp_resolve.py         # Mode D: Superbubble-Guided Global MILP
+│   ├── simplify.py             # SIMPLIFY (A/B/C/D), xuất FASTA
 │   └── cli.py                  # Điểm vào dòng lệnh (python3 -m assembler.cli)
 ├── tests/                      # Bộ kiểm thử unittest
 │   ├── test_brute.py           # BRUTE-SUPERBUBBLES & kiểm tra ngẫu nhiên
@@ -51,11 +52,12 @@ reads.fq / KMC / Jellyfish
    build_graph() -> DeBruijnGraph -> compact_unitigs() -> UnitigGraph
         │
         ▼
- [assembler/simplify.py]  simplify_graph(ug, mode="A"|"B"|"C")
-   ├──► [assembler/tips.py]         remove_tips(ug)               [Mode A, B, C]
+ [assembler/simplify.py]  simplify_graph(ug, mode="A"|"B"|"C"|"D")
+   ├──► [assembler/tips.py]         remove_tips(ug)                   [Mode A, B, C, D]
    ├──► [assembler/bubbles.py]      simple_bubbles(), tour_bus_lite() [Mode B, C]
-   ├──► [assembler/superbubble.py]  resolve_superbubbles()        [Mode C]
-   └──► [assembler/graph.py]        recompact(ug) = unitigs_to_kmers -> build_graph -> compact_unitigs
+   ├──► [assembler/superbubble.py]  resolve_superbubbles()            [Mode C]
+   ├──► [assembler/milp_resolve.py] resolve_superbubble_chains_milp() [Mode D]
+   └──► [assembler/graph.py]        recompact(ug) [A/B/C] | compact_linear_unitigs(ug) [D]
         │
         ▼
  [assembler/simplify.py]  export_fasta(ug, output_path)
@@ -288,16 +290,34 @@ FUNCTION RESOLVE(ug, sb):
 
 ---
 
-### 3.7. `assembler/simplify.py` & `assembler/cli.py`
+### 3.7. `assembler/milp_resolve.py` (Mode D — Superbubble-Guided Global MILP)
+**Lớp & cấu trúc dữ liệu:**
+- **`SuperbubbleChain` (`@dataclass(frozen=True)`)**: `entrance: int`, `exit: int`, `nodes: frozenset[int]`, `edges: tuple[tuple[int, int], ...]`.
+- **`MILPSolution` (`@dataclass`)**: `node_copies: dict[int, int]`, `edge_flows: dict[tuple[int, int], int]`, `objective: float`, `backend: str` (`"scipy_highs"`, `"pulp_cbc"`, hoặc `"exact_bnb"`).
+
+**Các hàm chính:**
+- `estimate_baseline_coverage(ug, min_len_factor=5) -> float`: Loại bỏ unitig nhiễu (`cov <= 2.0`), lọc các unitig dài (`length >= 5 * k` hoặc top 25%), cắt ngoại lai 10% hai đầu, tính trung vị có trọng số chiều dài, và tự phát hiện chữ ký lưỡng bội/1:1 qua các cặp nhánh bong bóng để trả về độ phủ nền đơn bản $C_0$.
+- `group_into_chains(ug, sbs=None, max_nodes=128) -> list[SuperbubbleChain]`: Loại bỏ siêu bọt khí bị bao trọn bên trong bọt khí lớn hơn, rồi nối tiếp các siêu bọt khí có `t1 == s2` hoặc nối qua cầu tuyến tính duy nhất thành chuỗi $G_C = (V_C, E_C)$ có kích thước $\le$ `max_nodes`.
+- `solve_chain_milp(ug, chain, c0, lambda_pen=0.1, backend="auto") -> MILPSolution | None`: Giải MILP trên $G_C$ (tự chọn `scipy.optimize.milp`/HiGHS, `pulp`/CBC, hoặc bộ giải nhánh-cận topo chính xác `_solve_exact_bnb` bằng Python thuần).
+- `_untangle_separated_junctions(ug, chain, sol, c0) -> bool`: Tách nút cổ chai đa bản sao bên trong chuỗi khi độ phủ hai nhánh vào/ra phân tách rõ (`>= 0.35 * C_0` và tỷ lệ `>= 1.4x`) và lưu lượng khớp đôi; giữ nguyên nút giao khi độ phủ ngang bằng nhau để đảm bảo không gây switch error.
+- `resolve_superbubble_chains_milp(ug, lambda_pen=0.1, max_chain_nodes=128, baseline_cov=None, backend="auto") -> int`: Điều phối toàn bộ Mode D (gồm `_prune_obvious_error_branches`, giải MILP theo chuỗi, cắt `x_u == 0` và `f_uv == 0`, tách luồng).
+
+**Mô hình MILP trên từng chuỗi $G_C = (V_C, E_C)$:**
+$$\min \sum_{u \in V_C} L_u d_u + \lambda \sum_{(u,v) \in E_C} f_{uv}$$
+với bảo toàn luồng $\sum f_{pu} = x_u = \sum f_{uv}$ tại mọi nút trong, $x_S = x_T \ge 1$, và tuyến tính hóa $d_u \ge \pm (x_u C_0 - c_u)$.
+
+---
+
+### 3.8. `assembler/simplify.py` & `assembler/cli.py`
 **Lớp & hàm trong `simplify.py`:**
-- **`SimplifyStats` (`@dataclass`)**: `mode`, `rounds`, `tips_removed`, `simple_bubbles_popped`, `tour_bus_collapsed`, `superbubbles_resolved`, cùng phương thức `to_dict()`.
-- `simplify_graph(ug, mode="C", max_rounds=5, max_tip_len=None, max_bubble_len=None, min_identity=0.75, max_superbubble_nodes=128) -> tuple[UnitigGraph, SimplifyStats]` (`SIMPLIFY`).
+- **`SimplifyStats` (`@dataclass`)**: `mode`, `rounds`, `tips_removed`, `simple_bubbles_popped`, `tour_bus_collapsed`, `superbubbles_resolved`, `milp_chains_resolved`, cùng phương thức `to_dict()`.
+- `simplify_graph(ug, mode="C", max_rounds=5, max_tip_len=None, max_bubble_len=None, min_identity=0.75, max_superbubble_nodes=128, milp_lambda=0.1, milp_baseline_cov=None) -> tuple[UnitigGraph, SimplifyStats]` (`SIMPLIFY`).
 - `export_fasta(ug, output_path, min_len=0, dedup_rc=True, prefix="ctg", line_width=80) -> list[tuple[str, str, float]]`.
 
 **Hàm trong `cli.py`:**
 - `compute_n50(lengths) -> int`: Tính N50 bằng cách sắp xếp giảm dần và cộng dồn đến $\ge 50\%$ tổng chiều dài.
-- `build_parser() -> argparse.ArgumentParser`: Định nghĩa các cờ `--mode {A,B,C}`, `--k`, `--min-count`, `--format {auto,reads,kmc,jellyfish}`, `--single-strand`, `--min-contig-len`, `--max-rounds`, `--stats-json`, `-o/--output`.
-- `_detect_input_kind(path, fmt)` & `main(argv=None) -> int`: Thực thi luồng hoàn chỉnh và in thống kê ra `stderr`.
+- `build_parser() -> argparse.ArgumentParser`: Định nghĩa các cờ `--mode {A,B,C,D}`, `--k`, `--min-count`, `--format {auto,reads,kmc,jellyfish}`, `--single-strand`, `--min-contig-len`, `--max-rounds`, `--stats-json`, `-o/--output`.
+- `_detect_input_kind(path, fmt)` & `main(argv=None) -> int`: Thực thi luồng hoàn chỉnh, đo `runtime_sec` và in thống kê ra `stderr`.
 
 **Mã giả:**
 ```text
@@ -309,42 +329,47 @@ FUNCTION SIMPLIFY(ug, mode="C", max_rounds=5):
             changed += simple_bubbles(ug) + tour_bus_lite(ug)
         IF mode == "C":
             changed += resolve_superbubbles(ug)
-        ug = recompact(ug)
+        IF mode == "D":
+            changed += resolve_superbubble_chains_milp(ug)
+            ug = compact_linear_unitigs(ug)
+        ELSE:
+            ug = recompact(ug)
         IF changed == 0: BREAK
     RETURN ug, stats
 ```
 
 ---
 
-### 3.8. `tests/test_brute.py` & `tests/test_units.py`
+### 3.9. `tests/test_brute.py` & `tests/test_units.py`
 **Trong `tests/test_brute.py`:**
 - `_forward_without_exit(adj, s, t)`: BFS xuôi từ `s`, không mở rộng ra khỏi `t`.
 - `_backward_without_entrance(radj, t, s)`: BFS ngược từ `t`, không mở rộng qua `s`.
 - `_is_induced_dag(adj, nodes)`: Kiểm tra phi chu trình bằng thuật toán Kahn.
 - `brute_superbubbles(graph, include_trivial=False)` (`BRUTE-SUPERBUBBLES`): Tìm mọi cặp `(s, t)` thỏa mãn đủ 4 điều kiện Reachability, Matching, Acyclicity, Minimality.
 - **`TestBruteSuperbubbles(unittest.TestCase)`**:
-  - `test_handcrafted_edge_cases`: 10 đồ thị biên (bong bóng đơn, lồng nhau, chuỗi nối tiếp, chu trình ngoài `t->c->s`, cạnh cấm `t->s`, tip bên trong, cạnh ngoài đi vào lõi, chu trình nội tại, tự khuyên tại `s`, diamond có cạnh tắt).
-  - `test_random_directed_graphs`: 250 đồ thị có hướng ngẫu nhiên (`N = 4..15`, xác suất cạnh `0.15/0.25/0.35`).
-  - `test_random_dags_with_planted_superbubbles`: 150 DAG ngẫu nhiên (`N = 6..18`, có 1/3 trường hợp thêm cạnh ngược tạo chu trình).
+  - `test_handcrafted_edge_cases`: 10 đồ thị biên.
+  - `test_random_directed_graphs`: 250 đồ thị có hướng ngẫu nhiên (`N = 4..15`).
+  - `test_random_dags_with_planted_superbubbles`: 150 DAG ngẫu nhiên (`N = 6..18`).
 
 **Trong `tests/test_units.py`:**
 - **`TestKmers`**: `test_revcomp_and_count_kmers_fastq_and_gz`, `test_kmc_and_jellyfish_tables`.
 - **`TestGraphAndCompaction`**: `test_build_compact_and_unitigs_to_kmers_roundtrip`, `test_pure_isolated_cycle_preserved`.
-- **`TestSimplificationPasses`**: `test_remove_tips`, `test_simple_bubbles_and_tour_bus_lite`, `test_resolve_nested_superbubble` (trên đồ thị 7 nút).
-- **`TestSimplifyAndCLI`**: `test_cli_end_to_end_modes` (kiểm thử đầu-cuối CLI `mode=C, k=21`).
+- **`TestSimplificationPasses`**: `test_remove_tips`, `test_simple_bubbles_and_tour_bus_lite`, `test_resolve_nested_superbubble`.
+- **`TestSimplifyAndCLI`**: `test_cli_end_to_end_modes` (kiểm thử đầu-cuối CLI cho cả `mode=C` và `mode=D`).
+- **`TestModeDMILP`**: `test_milp_section5_three_branch_bubble` (kiểm tra ví dụ 3 nhánh có nhiễu 2x), `test_milp_avoids_switch_error_and_untangles_unequal_strains` (kiểm tra chống switch error lưỡng bội 22/18 vs 18/22 và tách nút lặp 30x vs 15x).
 
 ---
 
-### 3.9. Thư mục `bench/`
+### 3.10. Thư mục `bench/`
 1. **`bench/simulate.py`**:
-   - Hàm: `_random_seq`, `_mutate_base`, `generate_diploid_haplotypes(length=12000, snp_rate=0.004, indel_rate=0.001, complex_rate=0.0008, seed=42, flank=20)`, `simulate_reads(hap1, hap2, coverage=30.0, read_len=125, error_rate=0.004, seed=42)`, `write_fasta`, `write_truth_tsv`, `write_fastq`, `main`.
-   - Tạo `hap1.fa`, `hap2.fa`, `truth_variants.tsv` (cột: `chrom`, `pos_hap1`, `pos_hap2`, `type`, `ref_allele`, `alt_allele`, `hap1_context`, `hap2_context`), và `reads.fq`.
+   - Hỗ trợ `--scenario {diploid,repeats,metagenome}`: `generate_repeat_genome` (lặp nối tiếp và lặp xen kẽ 2–3 bản sao), `generate_diploid_haplotypes` (`hap1`, `hap2` với `SNP`, `INS`, `DEL`, `COMPLEX`), `generate_metagenome` (hỗn hợp chủng gần họ tỷ lệ phủ lệch).
+   - Tạo `hap1.fa`, `hap2.fa`, `truth_variants.tsv`, và `reads.fq`.
 2. **`bench/evaluate.py`**:
-   - Hàm: `compute_contiguity` (`num_contigs`, `total_bp`, `min_len`, `max_len`, `n50`, `n90`, `l50`, `aun`), `_merge_intervals`, `_align_with_minimap2` (`minimap2 -x asm5 -c --secondary=no`), `_align_python_fallback` (neo hạt giống `seed_k=21`, gom cụm theo đường chéo bucket 8 bp trên cả 2 mạch, mở rộng 2 đầu), `evaluate_alignment`, `evaluate_variants` (khớp chuỗi `hap1_context` / `hap2_context` trên contig và `revcomp`), `main`.
+   - `compute_contiguity` (`N50`, `NG50`, `N90`, `L50`, `auN`, `max_len`), `evaluate_alignment` (`minimap2` hoặc `python_fallback` tính `genome_fraction` và `split_misassemblies`), `evaluate_variants` (`variant_recall`, `both_alleles_recall`, `switch_errors`, `chimeric_contigs`), ghép thêm `runtime_sec` và `milp_chains_resolved` từ `--stats-json`.
 3. **`bench/plots.py`**:
-   - Hàm: `_load_metrics`, `_render_svg_bar_chart` (tạo SVG 4 khung: `n50`, `num_contigs`, `hap1_coverage`, `variant_recall`), `_try_render_matplotlib` (xuất PNG nếu có `matplotlib`), `main`.
+   - Vẽ 4 khung SVG (+ PNG nếu có `matplotlib`): `N50`, `Genome Fraction`, `Both-Alleles Recall`, `Switch Errors`.
 4. **`bench/run_all.sh`**:
-   - Chạy lần lượt `bench.simulate` $\rightarrow$ `assembler.cli` với `MODE in {A, B, C}` $\rightarrow$ `bench.evaluate` $\rightarrow$ `bench.plots` $\rightarrow$ in bảng `metrics.tsv`.
+   - Chạy lần lượt 3 kịch bản (`diploid`, `repeats`, `metagenome`) $\times$ 4 chế độ (`A`, `B`, `C`, `D`) $\rightarrow$ `evaluate` $\rightarrow$ `plots` $\rightarrow$ in bảng tổng hợp `metrics.tsv`.
 
 ---
 
@@ -354,13 +379,14 @@ FUNCTION SIMPLIFY(ug, mode="C", max_rounds=5):
 # 1. Chạy toàn bộ unit test và kiểm chứng brute-force superbubbles
 python3 -m unittest discover -s tests -v
 
-# 2. Chạy lắp ráp trực tiếp bằng CLI (ví dụ Mode C, k=31)
-python3 -m assembler.cli --mode C --k 31 reads.fq -o ctg.fa
+# 2. Chạy lắp ráp trực tiếp bằng CLI (ví dụ Mode C hoặc Mode D, k=31)
+python3 -m assembler.cli --mode C --k 31 reads.fq -o ctg_c.fa
+python3 -m assembler.cli --mode D --k 31 reads.fq -o ctg_d.fa
 
 # 3. Chạy lắp ráp từ bảng k-mer của KMC hoặc Jellyfish
-python3 -m assembler.cli --mode C --format kmc kmc_dump.txt -o ctg.fa
-python3 -m assembler.cli --mode C --format jellyfish jf_dump.fa -o ctg.fa
+python3 -m assembler.cli --mode D --format kmc kmc_dump.txt -o ctg.fa
+python3 -m assembler.cli --mode D --format jellyfish jf_dump.fa -o ctg.fa
 
-# 4. Chạy toàn bộ benchmark giả lập (Mode A, B, C + đánh giá + vẽ biểu đồ)
+# 4. Chạy toàn bộ benchmark 3 kịch bản (Mode A, B, C, D + đánh giá + vẽ biểu đồ)
 bash bench/run_all.sh
 ```

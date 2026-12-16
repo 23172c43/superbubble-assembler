@@ -19,6 +19,7 @@ def _render_svg_bar_chart(
     rows: list[dict[str, str]],
     panels: list[tuple[str, str, bool]],
     out_svg: Path,
+    title: str = "Superbubble Assembler Benchmark Comparison",
 ) -> None:
     """Render a multi-panel bar chart SVG without external dependencies."""
     panel_w = 340
@@ -31,10 +32,10 @@ def _render_svg_bar_chart(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="{total_h}" '
         f'viewBox="0 0 {total_w} {total_h}" style="font-family: sans-serif; background: #ffffff;">',
         f'<text x="{total_w / 2:.1f}" y="26" text-anchor="middle" font-size="16" '
-        f'font-weight="bold" fill="#111827">Superbubble Assembler Benchmark Comparison</text>',
+        f'font-weight="bold" fill="#111827">{escape(title)}</text>',
     ]
 
-    for p_idx, (col, title, is_pct) in enumerate(panels):
+    for p_idx, (col, panel_title, is_pct) in enumerate(panels):
         x0 = margin + p_idx * (panel_w + margin)
         y0 = 45
         plot_l = x0 + 52
@@ -50,20 +51,14 @@ def _render_svg_bar_chart(
         )
         lines.append(
             f'<text x="{x0 + panel_w / 2:.1f}" y="{y0 + 18}" text-anchor="middle" '
-            f'font-size="13" font-weight="bold" fill="#1f2937">{escape(title)}</text>'
+            f'font-size="13" font-weight="bold" fill="#1f2937">{escape(panel_title)}</text>'
         )
 
         vals = [float(r.get(col, 0) or 0) for r in rows]
         max_v = 1.0 if is_pct else max(vals + [1.0]) * 1.15
 
-        # Axes
-        lines.append(
-            f'<line x1="{plot_l}" y1="{plot_t}" x2="{plot_l}" y2="{plot_b}" stroke="#9ca3af" />'
-        )
-        lines.append(
-            f'<line x1="{plot_l}" y1="{plot_b}" x2="{plot_r}" y2="{plot_b}" stroke="#9ca3af" />'
-        )
-        # Grid & y-axis ticks
+        lines.append(f'<line x1="{plot_l}" y1="{plot_t}" x2="{plot_l}" y2="{plot_b}" stroke="#9ca3af" />')
+        lines.append(f'<line x1="{plot_l}" y1="{plot_b}" x2="{plot_r}" y2="{plot_b}" stroke="#9ca3af" />')
         for frac in (0.0, 0.5, 1.0):
             gy = plot_b - frac * ph
             tick_val = max_v * frac
@@ -112,6 +107,7 @@ def _try_render_matplotlib(
     rows: list[dict[str, str]],
     panels: list[tuple[str, str, bool]],
     out_png: Path,
+    title: str = "Superbubble Assembler Benchmark Comparison",
 ) -> bool:
     try:
         import matplotlib
@@ -128,10 +124,10 @@ def _try_render_matplotlib(
     labels = [r.get("label", str(i)) for i, r in enumerate(rows)]
     colors = [_PALETTE[i % len(_PALETTE)] for i in range(len(rows))]
 
-    for ax, (col, title, is_pct) in zip(axes, panels):
+    for ax, (col, panel_title, is_pct) in zip(axes, panels):
         vals = [float(r.get(col, 0) or 0) * (100.0 if is_pct else 1.0) for r in rows]
         bars = ax.bar(labels, vals, color=colors)
-        ax.set_title(title)
+        ax.set_title(panel_title)
         if is_pct:
             ax.set_ylim(0, 110)
             ax.set_ylabel("%")
@@ -139,7 +135,7 @@ def _try_render_matplotlib(
             txt = f"{v:.1f}%" if is_pct else f"{int(round(v))}"
             ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height(), txt, ha="center", va="bottom", fontsize=9)
 
-    fig.suptitle("Superbubble Assembler Benchmark Comparison")
+    fig.suptitle(title)
     fig.tight_layout()
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=150)
@@ -151,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Plot assembler benchmark metrics across modes.")
     parser.add_argument("--metrics", required=True, help="Summary TSV produced by bench/evaluate.py.")
     parser.add_argument("--out-dir", default="bench/out", help="Output directory for charts. Default: bench/out.")
+    parser.add_argument("--title", default="Superbubble Assembler Benchmark Comparison", help="Chart title.")
     args = parser.parse_args(argv)
 
     rows = _load_metrics(Path(args.metrics))
@@ -160,17 +157,17 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(args.out_dir)
     panels = [
         ("n50", "N50 (bp)", False),
-        ("num_contigs", "Contig Count", False),
-        ("hap1_coverage", "Hap1 Coverage", True),
-        ("variant_recall", "Variant Recall (Any Allele)", True),
+        ("genome_fraction", "Genome Fraction", True),
+        ("both_alleles_recall", "Both-Alleles Recall", True),
+        ("switch_errors", "Switch Errors", False),
     ]
 
     svg_path = out_dir / "benchmark_comparison.svg"
-    _render_svg_bar_chart(rows, panels, svg_path)
+    _render_svg_bar_chart(rows, panels, svg_path, title=args.title)
     print(f"[plots] wrote {svg_path}")
 
     png_path = out_dir / "benchmark_comparison.png"
-    if _try_render_matplotlib(rows, panels, png_path):
+    if _try_render_matplotlib(rows, panels, png_path, title=args.title):
         print(f"[plots] wrote {png_path}")
     return 0
 

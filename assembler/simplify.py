@@ -6,8 +6,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from assembler.bubbles import simple_bubbles, tour_bus_lite
-from assembler.graph import UnitigGraph, recompact
+from assembler.graph import UnitigGraph, compact_linear_unitigs, recompact
 from assembler.kmers import revcomp
+from assembler.milp_resolve import resolve_superbubble_chains_milp
 from assembler.superbubble import resolve_superbubbles
 from assembler.tips import remove_tips
 
@@ -22,6 +23,7 @@ class SimplifyStats:
     simple_bubbles_popped: int = 0
     tour_bus_collapsed: int = 0
     superbubbles_resolved: int = 0
+    milp_chains_resolved: int = 0
 
     def to_dict(self) -> dict[str, int | str]:
         return asdict(self)
@@ -35,17 +37,20 @@ def simplify_graph(
     max_bubble_len: int | None = None,
     min_identity: float = 0.75,
     max_superbubble_nodes: int = 128,
+    milp_lambda: float = 0.1,
+    milp_baseline_cov: float | None = None,
 ) -> tuple[UnitigGraph, SimplifyStats]:
-    """SIMPLIFY: Simplify a UnitigGraph according to mode A, B, or C.
+    """SIMPLIFY: Simplify a UnitigGraph according to mode A, B, C, or D.
 
     Modes:
       - A: Tip removal only (`REMOVE-TIPS`).
       - B: Tip removal + simple bubbles + Tour-Bus-lite (`REMOVE-TIPS`, `SIMPLE-BUBBLES`, `TOUR-BUS-LITE`).
-      - C: Full pipeline including superbubble resolution (`FIND-EXIT`, `RESOLVE`, `SUPER-BUBBLES`).
+      - C: Full greedy pipeline including superbubble resolution (`FIND-EXIT`, `RESOLVE`, `SUPER-BUBBLES`).
+      - D: Superbubble-Guided Global MILP (`REMOVE-TIPS`, `resolve_superbubble_chains_milp`).
     """
     mode_norm = mode.upper()
-    if mode_norm not in {"A", "B", "C"}:
-        raise ValueError(f"Unsupported simplification mode {mode!r}; expected A, B, or C")
+    if mode_norm not in {"A", "B", "C", "D"}:
+        raise ValueError(f"Unsupported simplification mode {mode!r}; expected A, B, C, or D")
 
     stats = SimplifyStats(mode=mode_norm)
 
@@ -71,7 +76,19 @@ def simplify_graph(
             stats.superbubbles_resolved += sup_cnt
             changed += sup_cnt
 
-        ug = recompact(ug)
+        if mode_norm == "D":
+            milp_cnt = resolve_superbubble_chains_milp(
+                ug,
+                lambda_pen=milp_lambda,
+                max_chain_nodes=max_superbubble_nodes,
+                baseline_cov=milp_baseline_cov,
+            )
+            stats.milp_chains_resolved += milp_cnt
+            changed += milp_cnt
+            ug = compact_linear_unitigs(ug)
+        else:
+            ug = recompact(ug)
+
         if changed == 0:
             break
 

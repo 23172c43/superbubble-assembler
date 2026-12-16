@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 from assembler.graph import build_graph, compact_unitigs
@@ -43,9 +44,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["A", "B", "C", "a", "b", "c"],
+        choices=["A", "B", "C", "D", "a", "b", "c", "d"],
         default="C",
-        help="Simplification mode: A (tips), B (tips+bubbles+tour-bus), C (full + superbubbles). Default: C.",
+        help="Simplification mode: A (tips), B (+bubbles+tour-bus), C (+greedy superbubbles), D (+global MILP chains). Default: C.",
     )
     parser.add_argument(
         "--k",
@@ -123,6 +124,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         k = table_k
 
+    t0 = time.perf_counter()
     dbg = build_graph(kmers, k=k, double_stranded=canonical)
     ug = compact_unitigs(dbg)
     ug, stats = simplify_graph(ug, mode=args.mode.upper(), max_rounds=args.max_rounds)
@@ -134,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         min_len=min_len,
         dedup_rc=canonical,
     )
+    elapsed_sec = round(time.perf_counter() - t0, 4)
 
     lengths = [len(seq) for _, seq, _ in exported]
     summary = {
@@ -145,6 +148,7 @@ def main(argv: list[str] | None = None) -> int:
         "total_bp": sum(lengths),
         "n50": compute_n50(lengths),
         "max_len": max(lengths, default=0),
+        "runtime_sec": elapsed_sec,
         **stats.to_dict(),
     }
 
@@ -155,9 +159,10 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"[assembler] mode={summary['mode']} k={k} contigs={summary['num_contigs']} "
-        f"total_bp={summary['total_bp']} N50={summary['n50']} "
+        f"total_bp={summary['total_bp']} N50={summary['n50']} time={elapsed_sec:.3f}s "
         f"(tips={stats.tips_removed}, simple={stats.simple_bubbles_popped}, "
-        f"tourbus={stats.tour_bus_collapsed}, superbubbles={stats.superbubbles_resolved})",
+        f"tourbus={stats.tour_bus_collapsed}, superbubbles={stats.superbubbles_resolved}, "
+        f"milp_chains={stats.milp_chains_resolved})",
         file=sys.stderr,
     )
     return 0
